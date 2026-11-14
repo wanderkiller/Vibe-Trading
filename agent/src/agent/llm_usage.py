@@ -54,6 +54,10 @@ def _normalize_llm_usage(usage: Any) -> dict[str, int] | None:
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
     }
+    if "calls" in usage:
+        normalized["calls"] = max(1, _coerce_usage_int(usage["calls"]))
+    if "context_input_tokens" in usage:
+        normalized["context_input_tokens"] = _coerce_usage_int(usage["context_input_tokens"])
     details = usage.get("input_token_details")
     if isinstance(details, dict):
         if details.get("cache_read") is not None:
@@ -105,7 +109,7 @@ def _record_llm_usage(
     totals["input_tokens"] = int(totals.get("input_tokens") or 0) + normalized["input_tokens"]
     totals["output_tokens"] = int(totals.get("output_tokens") or 0) + normalized["output_tokens"]
     totals["total_tokens"] = int(totals.get("total_tokens") or 0) + normalized["total_tokens"]
-    totals["calls"] = int(totals.get("calls") or 0) + 1
+    totals["calls"] = int(totals.get("calls") or 0) + normalized.get("calls", 1)
     for key in ("cache_read_tokens", "cache_creation_tokens", "reasoning_tokens"):
         if key in normalized:
             totals[key] = int(totals.get(key) or 0) + normalized[key]
@@ -113,8 +117,25 @@ def _record_llm_usage(
     if purpose is not None:
         entry["purpose"] = purpose
     summary.setdefault("per_iteration", []).append(entry)
-    summary["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    _write_llm_usage(run_dir, summary)
+    return normalized
 
+
+def _record_unreported_llm_call(run_dir: Path, summary: dict[str, Any]) -> None:
+    """Count a call whose provider reported no usage, without inventing tokens.
+
+    Args:
+        run_dir: Active run's artifact directory.
+        summary: The run's usage summary, updated in place.
+    """
+    totals = summary.setdefault("totals", {})
+    totals["unreported_calls"] = int(totals.get("unreported_calls") or 0) + 1
+    _write_llm_usage(run_dir, summary)
+
+
+def _write_llm_usage(run_dir: Path, summary: dict[str, Any]) -> None:
+    """Stamp and atomically persist the usage summary; a write failure is logged."""
+    summary["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     try:
         path = run_dir / LLM_USAGE_ARTIFACT
         tmp_path = path.with_suffix(path.suffix + ".tmp")
@@ -125,5 +146,3 @@ def _record_llm_usage(
         tmp_path.replace(path)
     except OSError as exc:
         logger.debug("LLM usage artifact write skipped: %s", exc)
-
-    return normalized
