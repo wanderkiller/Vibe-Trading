@@ -1,6 +1,6 @@
-# Local deployment for Vibe-Trading 0.1.18
+# Local deployment for Vibe-Trading 0.1.19
 
-This fork includes the upstream v0.1.18 release, Gemini thought-signature replay (already in upstream since 0.1.16),
+This fork includes the upstream v0.1.19 release, Gemini thought-signature replay (already in upstream since 0.1.16),
 and the deployment files used for the verified
 Docker installation.
 

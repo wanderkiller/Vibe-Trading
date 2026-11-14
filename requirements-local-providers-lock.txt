@@ -1,6 +1,6 @@
-# Local provider overlay for the 0.1.18 deployment.
+# Local provider overlay for the 0.1.19 deployment.
 # Preserve the adapters used by the 0.1.15 service; no floating extras install.
-# Upstream's base lock (0.1.18) now pins langchain-core 1.6.6 (langchain-anthropic 1.7.2 needs >=1.6.2) and carries
+# Upstream's base lock (0.1.19) now pins langchain-core 1.6.6 (langchain-anthropic 1.7.2 needs >=1.6.2) and carries
 # httpx2/httpcore2 2.13.1 and truststore itself, so the overlay no longer replaces any base pin.
 # Install after both upstream locks with --require-hashes --no-deps, then pip check.
 anthropic==1.5.0 \
