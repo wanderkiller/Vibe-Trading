@@ -1,8 +1,8 @@
-# Local deployment for Vibe-Trading 0.1.19
+# Local deployment for Vibe-Trading (upstream main 0b039db0a)
 
-This fork includes the upstream v0.1.19 release, Gemini thought-signature replay (already in upstream since 0.1.16),
-and the deployment files used for the verified
-Docker installation.
+This fork tracks upstream main (merged at 0b039db0a, after the v0.1.19
+release; the package still reports 0.1.19) and adds the deployment files used
+for the verified Docker installation.
 
 `Dockerfile.local` follows the upstream Dockerfile and adds Anthropic and
 DeepSeek adapters from `requirements-local-providers-lock.txt`. The overlay
@@ -37,12 +37,19 @@ When merging another upstream release, refresh Dockerfile.local from the new
 Dockerfile, retain the provider-overlay installation, and review both upstream
 dependency locks against the overlay.
 
-Validation for this update: 494 targeted backend tests and all 672 frontend
-tests passed, the production image built successfully, and pip check passed.
-The Anthropic, DeepSeek, Gemini, and OpenAI SDK adapters initialized and bound
-tools successfully. The configured Gemini endpoint also passed two consecutive
-streamed tool calls with thought signatures echoed back, followed by its final
-answer, both before and after deployment. Other providers were not exercised
-with live generation requests. Health/readiness, session database integrity,
-configuration hashes, user-skill hashes, and persistent mounts were checked
-after deployment.
+Upstream main stores each session as `thread.jsonl`. Pre-thread sessions are
+converted once (lazily on first access, or all at once with
+`vibe-trading sessions migrate`); the conversion writes
+`thread_migration.json` and keeps `messages.jsonl`, so an older image can still
+read the sessions after a rollback, but turns recorded by the newer image are
+only in `thread.jsonl`. Rehearse the migration on a copy of the vibe-home volume
+before deploying a release that changes the session format.
+
+Validation for the main 0b039db0a update (2026-12-01): the image built and pip
+check passed. The migration was rehearsed on a copy of vibe-home (11 of 11
+sessions migrated, a second run migrated 0, message counts per session matched
+the old API), then run in production with the same result (1032 thread items,
+message counts unchanged). The Anthropic adapter made a live call through the
+local gateway before and after deployment. Health/readiness, session database
+integrity, configuration hashes, user-skill hashes, and persistent mounts were
+checked after deployment. Upstream tests were not run locally.
