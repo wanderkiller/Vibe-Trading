@@ -59,7 +59,6 @@ VALID_SOURCES: set[str] = {
     "pykrx",
     "longbridge",
     "mt5",
-    "tickerall",
     "b3_cotahist",
     "local",
     "auto",
@@ -71,6 +70,10 @@ def register(cls: Type[Any]) -> Type[Any]:
 
     The class must have a ``name`` class attribute.
     """
+    from src.data_gateway.reads import loader_read
+
+    if not getattr(cls.fetch, "gateway_public_read", False):
+        cls.fetch = loader_read(cls.fetch)
     LOADER_REGISTRY[cls.name] = cls
     return cls
 
@@ -121,7 +124,6 @@ def _ensure_registered() -> None:
             "backtest.loaders.pykrx_loader",
             "backtest.loaders.longbridge",
             "backtest.loaders.mt5_loader",
-            "backtest.loaders.tickerall_loader",
             "backtest.loaders.b3_cotahist_loader",
             "backtest.loaders.local_loader",
         ]
@@ -142,7 +144,6 @@ def _ensure_registered() -> None:
 # unavailable ``local`` request can degrade into an unrelated network source.
 # An explicit ``local`` request that is unavailable is a config problem the user
 # must see, not something to paper over with a Yahoo/Tencent fetch.
-# ``tickerall`` joins for the same reason (explicit-only, the user's own broker key).
 # ``fmp`` joins because an explicit ``source="fmp"`` request must not silently
 # return data from a different source when the Stable endpoint 403s — the
 # caller asked for FMP provenance, not a Yahoo fallback (issue #1270).
@@ -153,7 +154,7 @@ def _ensure_registered() -> None:
 # as if it were Toman — a caliber error of about six orders of magnitude, not a
 # missing-data error. An unreachable Iranian endpoint must be visible.
 _NO_NETWORK_FALLBACK_SOURCES: frozenset[str] = frozenset(
-    {"local", "gildata", "tickerall", "fmp", "nobitex", "wallex", "b3_cotahist"}
+    {"local", "gildata", "fmp", "nobitex", "wallex", "b3_cotahist"}
 )
 
 
@@ -185,13 +186,17 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
         # for explicit source="mootdx" use. See HKUDS/Vibe-Trading#1729.
         "eastmoney",
         "baostock",
+        "yahoo",
         "akshare",
         "tushare",
         "local",
     ],
     "us_equity": [
+        # stooq retired from the default chain 2026-11-30: every non-browser
+        # request now gets a JavaScript proof-of-work challenge page instead
+        # of CSV, from GitHub runners and a second network alike. The
+        # loader stays registered for explicit source="stooq" use.
         "yahoo",
-        "stooq",
         "sina",
         "eastmoney",
         "yfinance",
@@ -218,6 +223,7 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
         "local",
     ],
     "india_equity": ["yahoo", "yfinance", "india_broker", "local"],
+    "jp_equity": ["yahoo", "yfinance", "local"],
     "kr_equity": ["pykrx", "yahoo", "yfinance", "local"],
     # TSX (.TO) / TSX Venture (.V): direct Yahoo first, SDK fallback second.
     "ca_equity": ["yahoo", "yfinance", "local"],
@@ -232,6 +238,12 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     # Vietnam (.VN): Yahoo lists HOSE only — HNX and UPCOM are unsupported,
     # so those two are reachable only through the user's local files.
     "vietnam_equity": ["yahoo", "yfinance", "local"],
+    # Taiwan: TWSE (.TW) and TPEx (.TWO) — Yahoo carries both suffixes
+    # verbatim; direct Yahoo first, SDK fallback second.
+    "taiwan_equity": ["yahoo", "yfinance", "local"],
+    # Europe: Xetra (.DE), Euronext Paris/Amsterdam (.PA/.AS), Borsa Italiana
+    # (.MI), SIX (.SW) and Warsaw (.WA). Yahoo carries each suffix verbatim.
+    "europe_equity": ["yahoo", "yfinance", "local"],
     # OKX first (native), then dedicated Binance, then generic CCXT / Yahoo.
     "crypto": ["okx", "binance", "ccxt", "yfinance", "local"],
     # tushare led this chain while implementing no futures endpoint at all
@@ -563,6 +575,10 @@ def refresh_source_order_overrides() -> None:
         # Preserve the remaining order without treating that as consent.
         if market in {"a_share", "hk_equity", "index"} and order.count("gildata") == 1:
             order.remove("gildata")
+        # Migrate a complete pre-Yahoo mainland ordering without discarding
+        # the user's relative priorities. Arbitrary missing sources still fail.
+        if market == "a_share" and sorted(order) == sorted(s for s in default if s != "yahoo"):
+            order.insert(order.index("local"), "yahoo")
         if order and is_valid_source_order(market, order):
             FALLBACK_CHAINS[market] = order[:]
             _ACTIVE_SOURCE_ORDER_OVERRIDES[market] = order[:]
@@ -657,7 +673,6 @@ def get_loader_cls_with_fallback(source: str) -> Type[Any]:
             "local": "Check your Data Bridge config "
             "(~/.vibe-trading/data-bridge/config.yaml) — it must exist and "
             "list at least one source.",
-            "tickerall": "Set TICKERALL_API_KEY and TICKERALL_ACCOUNT_ID.",
             "fmp": "Set FMP_API_KEY.",
             "gildata": "Enable Gildata market quotes in Settings and configure GILDATA_TOKEN.",
             "nobitex": "Nobitex's public endpoint was unreachable. It quotes in "

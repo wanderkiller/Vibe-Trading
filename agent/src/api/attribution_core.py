@@ -172,20 +172,23 @@ def _attribution_load_json(path: Path) -> Optional[Dict[str, Any]]:
 
 def _attribution_load_equity(
     run_dir: Path,
-) -> Tuple[Optional[List[str]], Optional[List[float]], Optional[List[float]], str]:
+) -> Tuple[
+    Optional[List[str]], Optional[List[float]], Optional[List[float]], str, float
+]:
     """Load dates, portfolio returns, and benchmark equity from ``equity.csv``.
 
     Args:
         run_dir: Root directory of the run.
 
     Returns:
-        ``(dates, portfolio_returns, benchmark_equity, benchmark_state)`` where
-        ``benchmark_state`` is ``"ok"``, ``"missing"``, or ``"non_finite"``.
-        Dates and returns are ``None`` when equity.csv itself is unreadable.
+        Dates, portfolio returns, benchmark equity, benchmark state, and the
+        opening benchmark return (zero when not recorded).
+        The state is ``"ok"``, ``"missing"``, or ``"non_finite"``. Dates and
+        portfolio returns are ``None`` when the file itself is unreadable.
     """
     fieldnames, rows = _attribution_read_csv(run_dir / "artifacts" / "equity.csv")
     if fieldnames is None or not rows or "ret" not in fieldnames or "timestamp" not in fieldnames:
-        return None, None, None, "missing"
+        return None, None, None, "missing", 0.0
 
     dates: List[str] = []
     portfolio_returns: List[float] = []
@@ -209,24 +212,30 @@ def _attribution_load_equity(
                 benchmark_equity.append(float("nan"))
 
     if not any(math.isfinite(value) for value in portfolio_returns):
-        return None, None, None, "missing"
+        return None, None, None, "missing", 0.0
 
+    days = _attribution_iso_dates(dates)
     if not has_benchmark_column or benchmark_all_blank:
-        return _attribution_iso_dates(dates), portfolio_returns, None, "missing"
+        return days, portfolio_returns, None, "missing", 0.0
     if any(math.isnan(value) for value in benchmark_equity):
-        return _attribution_iso_dates(dates), portfolio_returns, None, "non_finite"
-    return _attribution_iso_dates(dates), portfolio_returns, benchmark_equity, "ok"
+        return days, portfolio_returns, None, "non_finite", 0.0
+
+    # The first equity mark is already after the opening bar. The engine
+    # records active_ret = ret - benchmark return on that same bar.
+    active = _attribution_finite_float(rows[0].get("active_ret"))
+    opening_return = portfolio_returns[0] - active if active is not None else 0.0
+    if not math.isfinite(opening_return):
+        opening_return = 0.0
+    return days, portfolio_returns, benchmark_equity, "ok", opening_return
 
 
-def _attribution_benchmark_returns_from_equity(benchmark_equity: List[float]) -> Optional[List[float]]:
-    """Convert a benchmark equity curve into daily returns.
-
-    The first bar's return is defined as 0.0 (the curve's first value is the
-    first observation, matching the ``pct_change().fillna(0)`` convention).
-    """
+def _attribution_benchmark_returns_from_equity(
+    benchmark_equity: List[float], opening_return: float
+) -> Optional[List[float]]:
+    """Use the saved opening return, then consecutive visible equity marks."""
     if len(benchmark_equity) < 2:
         return None
-    returns = [0.0]
+    returns = [opening_return]
     for previous, current in zip(benchmark_equity[:-1], benchmark_equity[1:]):
         if previous <= 0.0:
             return None
@@ -685,13 +694,18 @@ def _attribution_brinson_asset_class_mode(
 
     class_weights: Dict[str, float] = {}
     class_return_sums: Dict[str, float] = {}
+    # A class with any unpriced member has no measurable return: summing only
+    # the priced members over the full class weight reads the rest as 0%.
+    unresolved_classes: set[str] = set()
     for symbol, weight in weights.items():
         if weight == 0.0:
             continue
         asset_class = str(_detect_market(symbol))
         class_weights[asset_class] = class_weights.get(asset_class, 0.0) + weight
         symbol_return = _attribution_symbol_cumulative_return(run_dir, symbol)
-        if symbol_return is not None:
+        if symbol_return is None:
+            unresolved_classes.add(asset_class)
+        else:
             class_return_sums[asset_class] = class_return_sums.get(asset_class, 0.0) + weight * symbol_return
 
     portfolio_weights: Dict[str, float] = {}
@@ -700,7 +714,11 @@ def _attribution_brinson_asset_class_mode(
     for asset_class, class_weight in class_weights.items():
         # A class whose long/short weights net to zero (market-neutral pair
         # inside one class) would divide by zero below; degrade instead.
-        if asset_class not in class_return_sums or abs(class_weight) <= _ATTRIBUTION_CLASS_WEIGHT_FLOOR:
+        if (
+            asset_class in unresolved_classes
+            or asset_class not in class_return_sums
+            or abs(class_weight) <= _ATTRIBUTION_CLASS_WEIGHT_FLOOR
+        ):
             degraded = True
             break
         portfolio_weights[asset_class] = class_weight
@@ -810,9 +828,17 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
         artifacts_usable = False
 
     if artifacts_usable:
-        dates, portfolio_returns, benchmark_equity, benchmark_state = _attribution_load_equity(run_dir)
+        dates, portfolio_returns, benchmark_equity, benchmark_state, opening_return = (
+            _attribution_load_equity(run_dir)
+        )
     else:
-        dates, portfolio_returns, benchmark_equity, benchmark_state = None, None, None, "missing"
+        dates, portfolio_returns, benchmark_equity, benchmark_state, opening_return = (
+            None,
+            None,
+            None,
+            "missing",
+            0.0,
+        )
 
     if dates is None or portfolio_returns is None:
         notes.append("attribution skipped: equity.csv is missing or unreadable")
@@ -840,7 +866,9 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
 
     benchmark_returns: Optional[List[float]] = None
     if benchmark_state == "ok" and benchmark_equity is not None:
-        benchmark_returns = _attribution_benchmark_returns_from_equity(benchmark_equity)
+        benchmark_returns = _attribution_benchmark_returns_from_equity(
+            benchmark_equity, opening_return
+        )
     if benchmark_returns is None and benchmark_ticker is None:
         benchmark_returns = _attribution_equal_weight_returns(run_dir, codes, dates)
 

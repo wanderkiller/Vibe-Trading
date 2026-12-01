@@ -271,9 +271,19 @@ def _execute_step(
             request.from_date, request.to_date, message, raw_payload,
         ), None
 
-    # 2b. pt-v1.2 cross-field gates (D5).  Shape/vocabulary checks already ran
-    #     in parse_request; these are the market-combination rules the shape
-    #     parser cannot own.  Both stay in-band and non-retryable.
+    # 2b. pt-v1.2/pt-v1.3 cross-field gates (D5).  Shape/vocabulary checks
+    #     already ran in parse_request; these are the market-combination rules
+    #     the shape parser cannot own.  All stay in-band and non-retryable.
+    if request.fill_model == "volume_share" and (
+        request.interval != "5m" or request.market != CN_A_MARKET
+    ):
+        return _error_document(
+            "INVALID_REQUEST", request.account_id, request.market,
+            request.from_date, request.to_date,
+            "fill_model 'volume_share' is a 5m cn_a-only policy; "
+            f"got interval={request.interval!r} market={request.market!r}",
+            raw_payload,
+        ), None
     if request.interval == "5m" and request.market != CN_A_MARKET:
         return _error_document(
             "INVALID_REQUEST", request.account_id, request.market,
@@ -293,6 +303,37 @@ def _execute_step(
             "interval 5m supports one trading day per step; the runner advances one day at a time",
             raw_payload,
         ), None
+
+    if request.uses_v1_4 and orders_at_end:
+        return (
+            _error_document(
+                "INVALID_REQUEST",
+                request.account_id,
+                request.market,
+                request.from_date,
+                request.to_date,
+                "caller cancellation is supported only by the stateless paper step, not saved accounts",
+                raw_payload,
+            ),
+            None,
+        )
+    from .cancellation import validate_request
+
+    try:
+        validate_request(request)
+    except ValueError as exc:
+        return (
+            _error_document(
+                "INVALID_REQUEST",
+                request.account_id,
+                request.market,
+                request.from_date,
+                request.to_date,
+                str(exc),
+                raw_payload,
+            ),
+            None,
+        )
 
     # 3. Market data over the frozen window (universe = positions ∪ orders;
     #    strategy_path mode ALSO unions the strategy file's declared UNIVERSE
@@ -426,7 +467,8 @@ def _execute_step(
             orders_by_day={request.to_date: request.orders or ()}, fee_model=request.fee_model,
             calendar_client=cal, limits_client=lim, hk_lot_sizes=hk_lot_sizes,
             corporate_action_unresolved_by_day=corporate_action_unresolved_by_day,
-            path_model=request.path_model, fill_model=request.fill_model)
+            path_model=request.path_model, fill_model=request.fill_model,
+            order_volume_ratio=request.order_volume_ratio)
     else:
         outcome = engine.match_orders(
             request,
@@ -496,10 +538,25 @@ class PaperTradeStepTool(BaseTool):
             "orders": {
                 "type": "array",
                 "description": (
-                    "Orders mode: array of {symbol, side, qty, limit?}. XOR with "
-                    "strategy_path; an empty array is the pure-valuation path."
+                    "Orders mode: array of {symbol, side, qty, limit?, order_id?}. XOR with "
+                    "strategy_path; an empty array is the pure-valuation path. A non-null "
+                    "order_id selects pt-v1.4, only for single-day 5m cn_a research."
                 ),
-                "items": {"type": "object"},
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "side": {"type": "string", "enum": ["buy", "sell"]},
+                        "qty": {"type": "number"},
+                        "limit": {"type": ["number", "null"]},
+                        "order_id": {
+                            "type": ["string", "null"],
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                    },
+                    "required": ["symbol", "side", "qty"],
+                },
             },
             "strategy_path": {
                 "type": "string",
@@ -521,8 +578,8 @@ class PaperTradeStepTool(BaseTool):
                 "default": "1d",
                 "description": (
                     "Optional pt-v1.2 bar interval. '1d' (default) keeps the pt-v1.1 "
-                    "daily close-price path; '5m' is cn_a-only and matches the whole "
-                    "continuous session as one bar (D1)."
+                    "daily close-price path; '5m' is cn_a-only and matches each "
+                    "continuous bar in chronological order."
                 ),
             },
             "session": {
@@ -545,11 +602,48 @@ class PaperTradeStepTool(BaseTool):
             },
             "fill_model": {
                 "type": "string",
-                "enum": ["all_or_none"],
+                "enum": ["all_or_none", "volume_share"],
                 "default": "all_or_none",
                 "description": (
-                    "Optional pt-v1.2 fill model: 'all_or_none' is the only P0 value — "
-                    "no partial fills, every order terminal in its bar."
+                    "Optional fill model: 'all_or_none' (the default) fills every "
+                    "order whole or not at all. 'volume_share' opts into pt-v1.3 "
+                    "per-order partial fills capped by each order's own share of "
+                    "the matched volume; it requires interval='5m' and market='cn_a'."
+                ),
+            },
+            "cancel_schedule": {
+                "type": ["array", "null"],
+                "description": (
+                    "Optional pt-v1.4 [{order_id, at}] for single-day 5m cn_a orders mode. "
+                    "Use same-day YYYY-MM-DDTHH:MM:00+08:00 session boundaries. "
+                    "Cancellation precedes matching at that bar label, stops future fills "
+                    "as pending_cancel, and settles at day end. Null/omitted keeps the "
+                    "legacy model; [] explicitly selects v1.4. No broker orders are sent."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                        "at": {"type": "string"},
+                    },
+                    "required": ["order_id", "at"],
+                    "additionalProperties": False,
+                },
+            },
+            "order_volume_ratio": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "default": 1.0,
+                "description": (
+                    "Optional pt-v1.3 per-order share of available volume, 0 < r <= 1. "
+                    "Accepted only together with fill_model='volume_share' (a ratio "
+                    "without it is INVALID_REQUEST); omitted or null means 1.0, which "
+                    "does not reduce fills. Each order is capped independently."
                 ),
             },
         },

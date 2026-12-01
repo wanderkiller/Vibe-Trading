@@ -1,28 +1,37 @@
 """Worker-side half of cooperative swarm cancellation.
 
 ``test_swarm_cancel_mid_flight_worker.py`` proves the runtime threads
-``cancel_event`` from ``cancel_run()`` into ``run_worker``; this file proves
-what ``run_worker`` does with it once it arrives:
+``cancel_event`` from ``cancel_run()`` into ``run_node``; this file proves
+what ``run_node`` does with it once it arrives:
 
 * set before an iteration starts → no LLM call is made, status ``cancelled``;
 * set while the stream is in flight → that turn's tool calls are never
   dispatched, status ``cancelled`` (a control run shows the same response
   *does* dispatch its tool when nothing is cancelled);
 * the event is handed to ``ChatLLM.stream_chat`` as ``should_cancel`` — the
-  same predicate ``AgentLoop`` passes — so the provider stream itself stops
+  same predicate ``AgentRuntime`` passes — so the provider stream itself stops
   early instead of running to its natural end.
 """
 
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
+
+import json
 import threading
 from pathlib import Path
 from unittest.mock import patch
 
-from src.providers.chat import LLMResponse, ToolCallRequest
+import pytest
+
+from src.kernel.contracts import LLMResponse, ToolCallRequest
+from src.session.thread import ThreadLog
+from src.swarm.artifacts import agent_artifact_dir, node_thread
 from src.swarm.models import SwarmAgentSpec, SwarmTask, WorkerResult
-import src.swarm.worker as worker_mod
-from src.swarm.worker import run_worker
+import src.swarm.node as worker_mod
+from src.swarm.node import run_node
 
 _TOOL_DEF = {
     "type": "function",
@@ -35,6 +44,7 @@ class _Registry:
 
     def __init__(self) -> None:
         self.executed: list[str] = []
+        self.policy = ToolPolicy.from_config(get_env_config())
 
     def get_definitions(self) -> list[dict]:
         """Return the single scripted tool definition."""
@@ -48,6 +58,9 @@ class _Registry:
         """Record the dispatch and return a benign JSON envelope."""
         self.executed.append(name)
         return '{"ok": true, "data": {}}'
+
+    def check_policy(self, name, arguments):
+        return self.policy(name, arguments)
 
 
 class _ScriptedLLM:
@@ -74,7 +87,7 @@ class _ScriptedLLM:
         """No-op: the stub owns no HTTP client."""
         return None
 
-    def stream_chat(self, messages, tools=None, on_text_chunk=None, timeout=None, should_cancel=None, on_waiting_chunk=None):
+    def stream_chat(self, messages, tools=None, on_text_chunk=None, timeout=None, should_cancel=None, on_waiting_chunk=None, **_callbacks):
         """Return the scripted response, optionally cancelling "mid-stream"."""
         self.calls += 1
         self.should_cancel_seen.append(should_cancel)
@@ -91,7 +104,7 @@ def _tool_call_response() -> LLMResponse:
     )
 
 
-def _run(tmp_path: Path, llm: _ScriptedLLM, registry: _Registry, cancel_event: threading.Event | None):
+def _run(tmp_path: Path, llm: _ScriptedLLM, registry: _Registry, cancel_event: threading.Event | None, *, on_event=None):
     """Run one tool-enabled worker against the scripted LLM and registry."""
     agent = SwarmAgentSpec(
         id="analyst",
@@ -104,17 +117,24 @@ def _run(tmp_path: Path, llm: _ScriptedLLM, registry: _Registry, cancel_event: t
     )
     task = SwarmTask(id="t1", agent_id="analyst", prompt_template="Do the thing.")
     events: list[str] = []
+
+    def record_event(event):
+        events.append(event.type)
+        if on_event is not None:
+            on_event(event)
+
     with (
         patch.object(worker_mod, "build_swarm_registry", lambda *a, **k: registry),
         patch.object(worker_mod, "ChatLLM", llm),
     ):
-        result = run_worker(
+        result = run_node(
+            policy=ToolPolicy.from_config(get_env_config()),
             agent_spec=agent,
             task=task,
             upstream_summaries={},
             user_vars={},
             run_dir=tmp_path,
-            event_callback=lambda ev: events.append(ev.type),
+            event_callback=record_event,
             cancel_event=cancel_event,
         )
     return result, events
@@ -133,7 +153,7 @@ def test_cancel_set_before_first_iteration_makes_no_llm_call(tmp_path):
     assert llm.calls == 0, "a cancel signalled before the iteration must not start an LLM call"
     assert registry.executed == []
     assert "worker_cancelled" in events
-    assert "Cancelled" in result.summary
+    assert result.summary == ""  # cancellation is status, not invented research
 
 
 def test_cancel_during_stream_skips_that_turns_tool_calls(tmp_path):
@@ -150,7 +170,35 @@ def test_cancel_during_stream_skips_that_turns_tool_calls(tmp_path):
         f"got {registry.executed}"
     )
     assert "worker_cancelled" in events
-    assert "tool_call" not in events
+    assert "item.started" not in events
+
+
+@pytest.mark.parametrize("cancel_at", ["first_result", "next_tool_event"])
+def test_cancel_during_tool_batch_keeps_completed_result(tmp_path, cancel_at):
+    cancel_event = threading.Event()
+    response = _tool_call_response()
+    response.tool_calls.append(ToolCallRequest(id="c2", name="noop_tool", arguments={}))
+    llm = _ScriptedLLM(response)
+
+    def cancel_after_event(event):
+        if cancel_at == "first_result" and event.type == "item.completed":
+            cancel_event.set()
+        elif cancel_at == "next_tool_event" and event.type == "item.started" and event.data["item"]["tool_call_id"] == "c2":
+            cancel_event.set()
+
+    registry = _Registry()
+    result, events = _run(tmp_path, llm, registry, cancel_event, on_event=cancel_after_event)
+
+    assert result.status == "cancelled"
+    assert llm.calls == 1
+    assert registry.executed == ["noop_tool"]
+    assert events.count("item.completed") == 1
+    assert "worker_cancelled" in events
+    artifact_dir = agent_artifact_dir(tmp_path, "analyst", "t1")
+    items = ThreadLog(node_thread(tmp_path, "analyst", "t1")).read()
+    results = {m.get("tool_call_id"): json.loads(m.get("content")) for m in items if m.type == "tool_result"}
+    assert results["c1"]["ok"] is True
+    assert results["c2"]["error_code"] == "tool_cancelled"
 
 
 def test_same_response_dispatches_its_tool_when_nothing_is_cancelled(tmp_path):
@@ -164,7 +212,7 @@ def test_same_response_dispatches_its_tool_when_nothing_is_cancelled(tmp_path):
 
     assert result.status != "cancelled"
     assert registry.executed == ["noop_tool", "noop_tool"], registry.executed
-    assert "tool_call" in events
+    assert "item.started" in events
     assert "worker_cancelled" not in events
 
 
@@ -177,21 +225,17 @@ def test_cancel_event_is_forwarded_to_stream_chat_as_should_cancel(tmp_path):
 
     assert llm.should_cancel_seen, "stream_chat was never called"
     predicate = llm.should_cancel_seen[0]
-    assert predicate == cancel_event.is_set, (
-        "the worker must hand cancel_event.is_set to stream_chat as should_cancel, "
-        "the same cooperative predicate AgentLoop uses"
-    )
+    assert callable(predicate)
     assert predicate() is False
     cancel_event.set()
     assert predicate() is True
 
 
-def test_no_cancel_event_leaves_stream_chat_signature_untouched(tmp_path):
-    """Callers that never pass cancel_event (older call sites, tests with stubs
-    whose stream_chat has no should_cancel parameter) must see no new kwarg."""
+def test_node_deadline_still_binds_cancel_predicate_without_parent(tmp_path):
+    """A standalone child turn also has a cooperative local deadline."""
     llm = _ScriptedLLM(_tool_call_response())
     registry = _Registry()
 
     _run(tmp_path, llm, registry, cancel_event=None)
 
-    assert llm.should_cancel_seen and all(p is None for p in llm.should_cancel_seen)
+    assert llm.should_cancel_seen and all(callable(p) and not p() for p in llm.should_cancel_seen)
