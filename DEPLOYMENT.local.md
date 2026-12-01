@@ -4,6 +4,15 @@ This fork tracks upstream main (merged at 0b039db0a, after the v0.1.19
 release; the package still reports 0.1.19) and adds the deployment files used
 for the verified Docker installation.
 
+Code patch carried on top of upstream (re-check on every merge, drop it once
+upstream fixes the same problem): `search_symbol` runs Eastmoney and Yahoo
+concurrently and caps Eastmoney at 3 s of the tool's 6 s gateway deadline
+(`agent/src/tools/symbol_search_tool.py`, tests in
+`agent/tests/test_symbol_search_tool.py`). From this server Eastmoney's suggest
+endpoint takes over 6 s on about half of requests; run one after the other,
+that used up the deadline, Yahoo was refused by local pacing and the tool
+failed with `data_gateway_unavailable`.
+
 `Dockerfile.local` follows the upstream Dockerfile and adds Anthropic and
 DeepSeek adapters from `requirements-local-providers-lock.txt`. The overlay
 pins versions and download hashes. Since 0.1.18 the base lock itself pins
