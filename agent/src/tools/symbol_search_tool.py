@@ -24,12 +24,16 @@ recorded under ``sources`` and the surviving candidates still return.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from backtest.loaders import eastmoney_client, sec_edgar_client, yahoo_client
+from backtest.loaders.acquisition import source_deadline
 from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 from src.market_data import FIAT_CODES, canonical_fx_pair
@@ -221,6 +225,45 @@ _NO_US = "__no_us__"
 # cross-module contract breaks silently.
 _SKIPPED = "skipped: "
 
+# Eastmoney's suggest endpoint can stall for 6-15 s on networks far from
+# mainland China, while the whole tool runs under one gateway deadline (6 s by
+# default). Run sequentially, a stall used the entire deadline: Yahoo was then
+# refused by local pacing and the tool failed. When Yahoo can answer the query
+# too, both run at once and Eastmoney gets at most this share of the deadline,
+# which leaves time for Yahoo and the later enrichment steps.
+_EASTMONEY_SHARED_BUDGET_S = 3.0
+
+
+def _search_eastmoney_within(query: str, budget: float) -> tuple[List[Dict[str, Any]], str]:
+    """Run :func:`_search_eastmoney` under a deadline no later than ``budget`` from now."""
+    until = time.monotonic() + budget
+    parent = source_deadline.get()
+    token = source_deadline.set(until if parent is None else min(parent, until))
+    try:
+        return _search_eastmoney(query)
+    finally:
+        source_deadline.reset(token)
+
+
+def _search_public_sources(
+    em_query: str, yahoo_query: str
+) -> tuple[tuple[List[Dict[str, Any]], str], tuple[List[Dict[str, Any]], str]]:
+    """Return ``(eastmoney_result, yahoo_result)`` for one query.
+
+    Yahoo skips non-ASCII queries, so for those Eastmoney is the only source and
+    keeps the full deadline. Otherwise both run concurrently; each thread runs
+    in a copy of the caller's context so the gateway deadlines still apply.
+    """
+    if not yahoo_query.isascii():
+        return _search_eastmoney(em_query), _search_yahoo(yahoo_query)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="symbol-search") as pool:
+        em = pool.submit(
+            contextvars.copy_context().run,
+            _search_eastmoney_within, em_query, _EASTMONEY_SHARED_BUDGET_S,
+        )
+        yh = pool.submit(contextvars.copy_context().run, _search_yahoo, yahoo_query)
+        return em.result(), yh.result()
+
 
 class SymbolSearchTool(BaseTool):
     """Resolve a company name or ticker fragment to candidate symbols."""
@@ -325,16 +368,16 @@ class SymbolSearchTool(BaseTool):
                 candidates.extend(public_hits)
 
         em_query = provider_query.replace("-", "_") if explicit_us else provider_query
-        em_hits, sources["eastmoney"] = _search_eastmoney(em_query)
-        candidates.extend(em_hits)
-
         # An explicit FX pair searches Yahoo by its canonical ``XXXYYY=X``
         # spelling — exact-symbol search is far more reliable than free text —
         # and always yields a deterministic candidate, so a throttled/outage
         # Yahoo (the earlier "GBP/USD -> 0 candidates" failure) never turns a
         # canonical pair into nothing.
         fx_pair = _canonical_fx_pair(query)
-        yh_hits, sources["yahoo"] = _search_yahoo(fx_pair or provider_query)
+        (em_hits, sources["eastmoney"]), (yh_hits, sources["yahoo"]) = (
+            _search_public_sources(em_query, fx_pair or provider_query)
+        )
+        candidates.extend(em_hits)
         candidates.extend(yh_hits)
         if fx_pair is not None:
             pair_no_x = fx_pair[:-2]

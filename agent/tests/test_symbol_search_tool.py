@@ -1367,7 +1367,8 @@ def test_project_us_suffix_is_translated_only_for_provider_search(monkeypatch, q
     monkeypatch.setattr(ss, "_search_eastmoney", search)
     monkeypatch.setattr(ss, "_search_yahoo", search)
     result = json.loads(ss.SymbolSearchTool.execute.__wrapped__(ss.SymbolSearchTool(), query=query))
-    assert calls == [expected.replace("-", "_"), expected]
+    # Eastmoney and Yahoo run concurrently, so only the set of queries is fixed.
+    assert sorted(calls) == sorted([expected.replace("-", "_"), expected])
     assert result["data"]["query"] == query
     assert [c["symbol"] for c in result["data"]["candidates"]] == [query.upper()]
 
@@ -1380,3 +1381,75 @@ def test_project_us_query_cannot_fabricate_identity_from_wrong_or_missing_hits(m
     result = json.loads(ss.SymbolSearchTool.execute.__wrapped__(ss.SymbolSearchTool(), query="AAPL.US"))
     assert result["data"]["query"] == "AAPL.US"
     assert result["data"]["candidates"] == [] and result["data"]["count"] == 0
+
+
+def _isolate_public_sources(monkeypatch):
+    monkeypatch.setattr(ss, "_search_selected_connector", lambda *args: ([], None, None))
+    monkeypatch.setattr("src.tools.gildata_identity.search_candidates", lambda *args: ([], None))
+    monkeypatch.setattr(ss.sec_edgar_client, "cik_for", lambda *args: None)
+
+
+def test_stalled_eastmoney_does_not_starve_yahoo(monkeypatch):
+    """Eastmoney and Yahoo run concurrently; Eastmoney's wait is capped below the tool deadline."""
+    import threading
+    import time
+
+    from backtest.loaders.acquisition import source_deadline
+
+    _isolate_public_sources(monkeypatch)
+    both_running = threading.Barrier(2, timeout=5)
+    seen = {}
+
+    def stalled_eastmoney(text):
+        both_running.wait()
+        seen["eastmoney_deadline"] = source_deadline.get()
+        return [], "eastmoney search failed: Read timed out"
+
+    def yahoo(text):
+        both_running.wait()
+        seen["yahoo_deadline"] = source_deadline.get()
+        return [{"symbol": "SPY.US", "market": "us", "source": "yahoo"}], "ok"
+
+    monkeypatch.setattr(ss, "_search_eastmoney", stalled_eastmoney)
+    monkeypatch.setattr(ss, "_search_yahoo", yahoo)
+    parent = time.monotonic() + 6.0
+    token = source_deadline.set(parent)
+    try:
+        started = time.monotonic()
+        result = json.loads(ss.SymbolSearchTool.execute.__wrapped__(ss.SymbolSearchTool(), query="SPY"))
+    finally:
+        source_deadline.reset(token)
+
+    assert [c["symbol"] for c in result["data"]["candidates"]] == ["SPY.US"]
+    assert result["data"]["sources"]["yahoo"] == "ok"
+    assert result["data"]["sources"]["eastmoney"].startswith("eastmoney search failed")
+    # Yahoo keeps the caller's deadline; Eastmoney gets a shorter one.
+    assert seen["yahoo_deadline"] == parent
+    assert seen["eastmoney_deadline"] <= started + ss._EASTMONEY_SHARED_BUDGET_S + 0.5
+    assert seen["eastmoney_deadline"] < parent
+
+
+def test_non_ascii_query_keeps_full_eastmoney_deadline(monkeypatch):
+    """Yahoo cannot answer non-ASCII queries, so Eastmoney is not capped for them."""
+    import time
+
+    from backtest.loaders.acquisition import source_deadline
+
+    _isolate_public_sources(monkeypatch)
+    seen = {}
+
+    def eastmoney(text):
+        seen["deadline"] = source_deadline.get()
+        return [{"symbol": "600519.SH", "market": "a_share", "source": "eastmoney"}], "ok"
+
+    monkeypatch.setattr(ss, "_search_eastmoney", eastmoney)
+    parent = time.monotonic() + 6.0
+    token = source_deadline.set(parent)
+    try:
+        result = json.loads(ss.SymbolSearchTool.execute.__wrapped__(ss.SymbolSearchTool(), query="贵州茅台"))
+    finally:
+        source_deadline.reset(token)
+
+    assert seen["deadline"] == parent
+    assert result["data"]["candidates"][0]["symbol"] == "600519.SH"
+    assert result["data"]["sources"]["yahoo"].startswith(ss._SKIPPED)
